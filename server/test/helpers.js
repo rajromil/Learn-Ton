@@ -89,6 +89,7 @@ const mongoBase = (process.env.TEST_MONGODB_URI || 'mongodb://127.0.0.1:27017').
 
 Object.assign(process.env, {
     MONGODB_URI: `${mongoBase}/learnton_test_${crypto.randomBytes(4).toString('hex')}`,
+    MONGODB_DB: '',
     CLIENT_URL: CLIENT,
     CLOUDINARY_URL: `cloudinary://key:secret@test?upload_prefix=${cloudinaryApi.url}`,
     CURRENCY: 'USD',
