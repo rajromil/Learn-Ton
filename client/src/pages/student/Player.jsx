@@ -9,6 +9,8 @@ import { toast } from 'react-toastify';
 import Rating from '../../components/student/Rating';
 import Footer from '../../components/student/Footer';
 import Loading from '../../components/student/Loading';
+import { getErrorMessage } from '../../utils/getErrorMessage'
+import { getVideoId } from '../../utils/getVideoId'
 
 const Player = ({ }) => {
 
@@ -26,7 +28,7 @@ const Player = ({ }) => {
       if (course._id === courseId) {
         setCourseData(course)
         course.courseRatings.map((item) => {
-          if (item.userId === userData._id) {
+          if (item.userId === userData?._id) {
             setInitialRating(item.rating)
           }
         })
@@ -46,7 +48,7 @@ const Player = ({ }) => {
     if (enrolledCourses.length > 0) {
       getCourseData()
     }
-  }, [enrolledCourses])
+  }, [enrolledCourses, userData])
 
   const markLectureAsCompleted = async (lectureId) => {
 
@@ -67,7 +69,7 @@ const Player = ({ }) => {
       }
 
     } catch (error) {
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
     }
 
   }
@@ -90,7 +92,7 @@ const Player = ({ }) => {
       }
 
     } catch (error) {
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
     }
 
   }
@@ -114,15 +116,16 @@ const Player = ({ }) => {
       }
 
     } catch (error) {
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
     }
   }
 
   useEffect(() => {
 
-    getCourseProgress()
+    // After a page refresh the user is not signed in yet when the page opens
+    if (userData) getCourseProgress()
 
-  }, [])
+  }, [userData])
 
   return courseData ? (
     <>
@@ -176,7 +179,7 @@ const Player = ({ }) => {
           playerData
             ? (
               <div>
-                <YouTube iframeClassName='w-full aspect-video' videoId={playerData.lectureUrl.split('/').pop()} />
+                <YouTube iframeClassName='w-full aspect-video' videoId={getVideoId(playerData.lectureUrl)} />
                 <div className='flex justify-between items-center mt-1'>
                   <p className='text-xl '>{playerData.chapter}.{playerData.lecture} {playerData.lectureTitle}</p>
                   <button onClick={() => markLectureAsCompleted(playerData.lectureId)} className='text-blue-600'>{progressData && progressData.lectureCompleted.includes(playerData.lectureId) ? 'Completed' : 'Mark Complete'}</button>

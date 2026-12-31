@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "react-toastify";
 import { useAuth, useUser } from "@clerk/clerk-react";
 import humanizeDuration from "humanize-duration";
+import { getErrorMessage } from "../utils/getErrorMessage";
 
 export const AppContext = createContext()
 
@@ -36,7 +37,7 @@ export const AppContextProvider = (props) => {
             }
 
         } catch (error) {
-            toast.error(error.message)
+            toast.error(getErrorMessage(error))
         }
 
     }
@@ -62,7 +63,7 @@ export const AppContextProvider = (props) => {
             )
 
         } catch (error) {
-            toast.error(error.message)
+            toast.error(getErrorMessage(error))
         }
 
     }
@@ -70,16 +71,22 @@ export const AppContextProvider = (props) => {
     // Fetch User Enrolled Courses
     const fetchUserEnrolledCourses = async () => {
 
-        const token = await getToken();
+        try {
 
-        const { data } = await axios.get(backendUrl + '/api/user/enrolled-courses',
-            { headers: { Authorization: `Bearer ${token}` } })
+            const token = await getToken();
 
-        if (data.success) {
-            setEnrolledCourses(data.enrolledCourses.reverse())
-        } else (
-            toast.error(data.message)
-        )
+            const { data } = await axios.get(backendUrl + '/api/user/enrolled-courses',
+                { headers: { Authorization: `Bearer ${token}` } })
+
+            if (data.success) {
+                setEnrolledCourses(data.enrolledCourses.reverse())
+            } else (
+                toast.error(data.message)
+            )
+
+        } catch (error) {
+            toast.error(getErrorMessage(error))
+        }
 
     }
 
@@ -142,6 +149,11 @@ export const AppContextProvider = (props) => {
         if (user) {
             fetchUserData()
             fetchUserEnrolledCourses()
+        } else {
+            // Signed out: forget the data of the previous user
+            setUserData(null)
+            setEnrolledCourses([])
+            setIsEducator(false)
         }
     }, [user])
 

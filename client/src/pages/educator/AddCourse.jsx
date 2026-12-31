@@ -5,13 +5,15 @@ import Quill from 'quill';
 import uniqid from 'uniqid';
 import axios from 'axios'
 import { AppContext } from '../../context/AppContext';
+import { getErrorMessage } from '../../utils/getErrorMessage'
+import { getVideoId } from '../../utils/getVideoId'
 
 const AddCourse = () => {
 
   const editorRef = useRef(null);
   const quillRef = useRef(null);
 
-  const { backendUrl, getToken } = useContext(AppContext)
+  const { backendUrl, getToken, fetchAllCourses } = useContext(AppContext)
 
   const [courseTitle, setCourseTitle] = useState('')
   const [coursePrice, setCoursePrice] = useState(0)
@@ -68,11 +70,17 @@ const AddCourse = () => {
   };
 
   const addLecture = () => {
+
+    if (!lectureDetails.lectureTitle.trim()) return toast.error('Enter a lecture title')
+    if (!(Number(lectureDetails.lectureDuration) > 0)) return toast.error('Enter the lecture duration in minutes')
+    if (!getVideoId(lectureDetails.lectureUrl)) return toast.error('Enter a valid YouTube link')
+
     setChapters(
       chapters.map((chapter) => {
         if (chapter.chapterId === currentChapterId) {
           const newLecture = {
             ...lectureDetails,
+            lectureDuration: Number(lectureDetails.lectureDuration),
             lectureOrder: chapter.chapterContent.length > 0 ? chapter.chapterContent.slice(-1)[0].lectureOrder + 1 : 1,
             lectureId: uniqid()
           };
@@ -96,7 +104,7 @@ const AddCourse = () => {
       e.preventDefault();
 
       if (!image) {
-        toast.error('Thumbnail Not Selected')
+        return toast.error('Thumbnail Not Selected')
       }
 
       const courseData = {
@@ -119,6 +127,7 @@ const AddCourse = () => {
 
       if (data.success) {
         toast.success(data.message)
+        fetchAllCourses()
         setCourseTitle('')
         setCoursePrice(0)
         setDiscount(0)
@@ -130,7 +139,7 @@ const AddCourse = () => {
       )
 
     } catch (error) {
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
     }
 
   };
@@ -143,10 +152,6 @@ const AddCourse = () => {
       });
     }
   }, []);
-
-  useEffect(() => {
-    console.log(chapters);
-  }, [chapters]);
 
   return (
     <div className='h-screen overflow-scroll flex flex-col items-start justify-between md:p-8 md:pb-0 p-4 pt-8 pb-0'>
