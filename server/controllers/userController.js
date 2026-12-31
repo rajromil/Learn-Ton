@@ -1,60 +1,121 @@
 import Course from "../models/Course.js"
 import { CourseProgress } from "../models/CourseProgress.js"
 import { Purchase } from "../models/Purchase.js"
-import User from "../models/User.js"
-import stripe from "stripe"
-
+import { getClientUrls } from "../configs/env.js"
+import { getStripe } from "../configs/stripe.js"
+import ApiError from "../utils/ApiError.js"
+import { assertCourseId, assertEnrolled, completePurchase } from "../utils/enrollment.js"
+import { discountedPrice, getCurrency, toStripeAmount } from "../utils/money.js"
+import { sanitizeDescription } from "../utils/sanitize.js"
+import { findOrSyncUser } from "../utils/syncUser.js"
 
 
 // Get User Data
-export const getUserData = async (req, res) => {
+export const getUserData = async (req, res, next) => {
     try {
 
-        const userId = req.auth.userId
-
-        const user = await User.findById(userId)
-
-        if (!user) {
-            return res.json({ success: false, message: 'User Not Found' })
-        }
+        const user = await findOrSyncUser(req.userId)
 
         res.json({ success: true, user })
 
     } catch (error) {
-        res.json({ success: false, message: error.message })
+        next(error)
     }
 }
 
+// The frontend address that Stripe sends the user back to
+const getReturnUrl = (req) => {
+
+    const allowed = getClientUrls()
+    const { origin } = req.headers
+
+    if (allowed.length) return allowed.includes(origin) ? origin : allowed[0]
+
+    if (!/^https?:\/\/[^/]+$/.test(origin ?? '')) throw new ApiError(400, 'Origin header is required')
+
+    return origin
+}
+
+// If the user already has a checkout for this course, continue it instead of
+// opening a second one that they could also pay. Returns its URL, if any.
+const resumeCheckout = async (userId, courseId, amount) => {
+
+    const purchases = await Purchase.find({
+        userId, courseId, status: { $in: ['pending', 'failed'] }, stripeSessionId: { $exists: true }
+    }).sort({ createdAt: -1 }).limit(5)
+
+    let url = null
+
+    for (const purchase of purchases) {
+
+        const session = await getStripe().checkout.sessions.retrieve(purchase.stripeSessionId)
+
+        if (session.status === 'complete') {
+
+            if (session.payment_status !== 'unpaid') {
+                // Paid, but the webhook has not arrived yet
+                await completePurchase(purchase)
+                throw new ApiError(409, 'You already paid for this course')
+            }
+
+            if (purchase.status === 'pending') throw new ApiError(409, 'Your payment is still being processed')
+
+        } else if (session.status === 'open') {
+
+            const samePrice = session.amount_total === toStripeAmount(amount) && session.currency === getCurrency()
+
+            if (!url && samePrice) {
+                url = session.url
+                await Purchase.updateOne({ _id: purchase._id, status: 'failed' }, { $set: { status: 'pending' } })
+            } else {
+                await getStripe().checkout.sessions.expire(session.id)
+                await Purchase.updateOne({ _id: purchase._id, status: { $ne: 'completed' } }, { $set: { status: 'expired' } })
+            }
+
+        } else {
+            await Purchase.updateOne({ _id: purchase._id, status: { $ne: 'completed' } }, { $set: { status: 'expired' } })
+        }
+    }
+
+    return url
+}
+
 // Purchase Course 
-export const purchaseCourse = async (req, res) => {
+export const purchaseCourse = async (req, res, next) => {
 
     try {
 
+        const { userId } = req
         const { courseId } = req.body
-        const { origin } = req.headers
 
+        assertCourseId(courseId)
 
-        const userId = req.auth.userId
+        const returnUrl = getReturnUrl(req)
 
-        const courseData = await Course.findById(courseId)
-        const userData = await User.findById(userId)
+        const courseData = await Course.findOne({ _id: courseId, isPublished: true })
+        if (!courseData) throw new ApiError(404, 'Course not found')
 
-        if (!userData || !courseData) {
-            return res.json({ success: false, message: 'Data Not Found' })
+        const userData = await findOrSyncUser(userId)
+
+        if (userData.enrolledCourses.some(id => id.equals(courseData._id))) {
+            throw new ApiError(409, 'You are already enrolled in this course')
         }
 
-        const purchaseData = {
-            courseId: courseData._id,
-            userId,
-            amount: (courseData.coursePrice - courseData.discount * courseData.coursePrice / 100).toFixed(2),
+        const currency = getCurrency()
+        const amount = discountedPrice(courseData, currency)
+
+        // Nothing to pay, so there is no payment to wait for
+        if (amount === 0) {
+            const purchase = await Purchase.create({ courseId: courseData._id, userId, amount })
+            await completePurchase(purchase)
+            return res.json({ success: true, session_url: `${returnUrl}/my-enrollments` })
         }
 
-        const newPurchase = await Purchase.create(purchaseData)
+        const openCheckoutUrl = await resumeCheckout(userId, courseData._id, amount)
+        if (openCheckoutUrl) return res.json({ success: true, session_url: openCheckoutUrl })
 
-        // Stripe Gateway Initialize
-        const stripeInstance = new stripe(process.env.STRIPE_SECRET_KEY)
-
-        const currency = process.env.CURRENCY.toLocaleLowerCase()
+        const newPurchase = await Purchase.create({ courseId: courseData._id, userId, amount })
+        const metadata = { purchaseId: newPurchase._id.toString() }
 
         // Creating line items to for Stripe
         const line_items = [{
@@ -63,144 +124,187 @@ export const purchaseCourse = async (req, res) => {
                 product_data: {
                     name: courseData.courseTitle
                 },
-                unit_amount: Math.floor(newPurchase.amount) * 100
+                unit_amount: toStripeAmount(amount, currency)
             },
             quantity: 1
         }]
 
-        const session = await stripeInstance.checkout.sessions.create({
-            success_url: `${origin}/loading/my-enrollments`,
-            cancel_url: `${origin}/`,
-            line_items: line_items,
-            mode: 'payment',
-            metadata: {
-                purchaseId: newPurchase._id.toString()
-            }
-        })
+        let session
+
+        try {
+            session = await getStripe().checkout.sessions.create({
+                success_url: `${returnUrl}/loading/my-enrollments`,
+                cancel_url: `${returnUrl}/`,
+                line_items: line_items,
+                mode: 'payment',
+                metadata,
+                payment_intent_data: { metadata }
+            })
+        } catch (error) {
+            console.error(`Checkout for purchase ${newPurchase._id} failed:`, error.message)
+            newPurchase.status = 'failed'
+            await newPurchase.save()
+            throw new ApiError(502, 'Payment could not be started. Please try again.')
+        }
+
+        newPurchase.stripeSessionId = session.id
+        await newPurchase.save()
 
         res.json({ success: true, session_url: session.url });
 
 
     } catch (error) {
-        res.json({ success: false, message: error.message });
+        next(error)
     }
 }
 
 // Users Enrolled Courses With Lecture Links
-export const userEnrolledCourses = async (req, res) => {
+export const userEnrolledCourses = async (req, res, next) => {
 
     try {
 
-        const userId = req.auth.userId
+        const { userId } = req
 
-        const userData = await User.findById(userId)
-            .populate('enrolledCourses')
+        const { enrolledCourses } = await findOrSyncUser(userId)
 
-        res.json({ success: true, enrolledCourses: userData.enrolledCourses })
+        const courses = await Course.find({ _id: { $in: enrolledCourses } }).select('-enrolledStudents').lean()
+        const coursesById = new Map(courses.map(course => [String(course._id), course]))
+
+        // In the order of enrollment, without other students' ids
+        const ids = [...new Set(enrolledCourses.map(String))]
+
+        res.json({
+            success: true,
+            enrolledCourses: ids.filter(id => coursesById.has(id)).map(id => {
+                const course = coursesById.get(id)
+                return {
+                    ...course,
+                    courseDescription: sanitizeDescription(course.courseDescription),
+                    courseRatings: course.courseRatings.map(({ userId: author, rating }) =>
+                        author === userId ? { userId, rating } : { rating })
+                }
+            })
+        })
 
     } catch (error) {
-        res.json({ success: false, message: error.message })
+        next(error)
     }
 
 }
 
+const lectureIdsOf = (course) =>
+    course.courseContent.flatMap(chapter => chapter.chapterContent.map(lecture => lecture.lectureId))
+
 // Update User Course Progress
-export const updateUserCourseProgress = async (req, res) => {
+export const updateUserCourseProgress = async (req, res, next) => {
 
     try {
 
-        const userId = req.auth.userId
-
+        const { userId } = req
         const { courseId, lectureId } = req.body
 
-        const progressData = await CourseProgress.findOne({ userId, courseId })
+        assertCourseId(courseId)
+        await assertEnrolled(userId, courseId)
 
-        if (progressData) {
+        const course = await Course.findById(courseId).select('courseContent').lean()
+        const lectureIds = course ? lectureIdsOf(course) : []
 
-            if (progressData.lectureCompleted.includes(lectureId)) {
-                return res.json({ success: true, message: 'Lecture Already Completed' })
-            }
+        if (!lectureIds.includes(lectureId)) throw new ApiError(404, 'Lecture not found')
 
-            progressData.lectureCompleted.push(lectureId)
-            await progressData.save()
+        const before = await saveLecture({ userId, courseId }, lectureId)
 
-        } else {
-
-            await CourseProgress.create({
-                userId,
-                courseId,
-                lectureCompleted: [lectureId]
-            })
-
+        if (before?.lectureCompleted.includes(lectureId)) {
+            return res.json({ success: true, message: 'Lecture Already Completed' })
         }
+
+        // Mark the course as completed once every lecture is done
+        await CourseProgress.updateOne(
+            { userId, courseId, lectureCompleted: { $all: lectureIds } },
+            { $set: { completed: true } }
+        )
 
         res.json({ success: true, message: 'Progress Updated' })
 
     } catch (error) {
-        res.json({ success: false, message: error.message })
+        next(error)
     }
 
 }
 
+// Add the lecture in one atomic step, so parallel requests do not lose progress.
+// Returns the progress as it was before.
+const saveLecture = async (filter, lectureId, retry = true) => {
+    try {
+        return await CourseProgress.findOneAndUpdate(filter, { $addToSet: { lectureCompleted: lectureId } }, {
+            upsert: true, returnDocument: 'before'
+        })
+    } catch (error) {
+        // Another request created the record first
+        if (error.code === 11000 && retry) return saveLecture(filter, lectureId, false)
+        throw error
+    }
+}
+
 // get User Course Progress
-export const getUserCourseProgress = async (req, res) => {
+export const getUserCourseProgress = async (req, res, next) => {
 
     try {
 
-        const userId = req.auth.userId
-
+        const { userId } = req
         const { courseId } = req.body
 
-        const progressData = await CourseProgress.findOne({ userId, courseId })
+        assertCourseId(courseId)
+
+        const progressData = await CourseProgress.findOne({ userId, courseId }).lean()
+
+        if (progressData) {
+            // Leave out lectures the educator has removed since
+            const course = await Course.findById(courseId).select('courseContent').lean()
+            const lectureIds = course ? lectureIdsOf(course) : []
+            progressData.lectureCompleted = lectureIds.filter(id => progressData.lectureCompleted.includes(id))
+            progressData.completed = lectureIds.length > 0 && progressData.lectureCompleted.length === lectureIds.length
+        }
 
         res.json({ success: true, progressData })
 
     } catch (error) {
-        res.json({ success: false, message: error.message })
+        next(error)
     }
 
 }
 
 // Add User Ratings to Course
-export const addUserRating = async (req, res) => {
-
-    const userId = req.auth.userId;
-    const { courseId, rating } = req.body;
-
-    // Validate inputs
-    if (!courseId || !userId || !rating || rating < 1 || rating > 5) {
-        return res.json({ success: false, message: 'InValid Details' });
-    }
+export const addUserRating = async (req, res, next) => {
 
     try {
-        // Find the course by ID
-        const course = await Course.findById(courseId);
 
-        if (!course) {
-            return res.json({ success: false, message: 'Course not found.' });
+        const { userId } = req;
+        const { courseId, rating } = req.body;
+
+        assertCourseId(courseId)
+
+        if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+            throw new ApiError(400, 'Rating must be a whole number from 1 to 5')
         }
 
-        const user = await User.findById(userId);
+        await assertEnrolled(userId, courseId)
 
-        if (!user || !user.enrolledCourses.includes(courseId)) {
-            return res.json({ success: false, message: 'User has not purchased this course.' });
+        // Update the existing rating
+        const updated = await Course.updateOne(
+            { _id: courseId, 'courseRatings.userId': userId },
+            { $set: { 'courseRatings.$.rating': rating } }
+        )
+
+        // Or add a new one
+        if (updated.matchedCount === 0) {
+            await Course.updateOne(
+                { _id: courseId, 'courseRatings.userId': { $ne: userId } },
+                { $push: { courseRatings: { userId, rating } } }
+            )
         }
-
-        // Check is user already rated
-        const existingRatingIndex = course.courseRatings.findIndex(r => r.userId === userId);
-
-        if (existingRatingIndex > -1) {
-            // Update the existing rating
-            course.courseRatings[existingRatingIndex].rating = rating;
-        } else {
-            // Add a new rating
-            course.courseRatings.push({ userId, rating });
-        }
-
-        await course.save();
 
         return res.json({ success: true, message: 'Rating added' });
     } catch (error) {
-        return res.json({ success: false, message: error.message });
+        next(error)
     }
 };
