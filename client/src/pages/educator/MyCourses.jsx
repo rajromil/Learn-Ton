@@ -3,6 +3,7 @@ import { AppContext } from '../../context/AppContext';
 import axios from 'axios';
 import { toast } from 'react-toastify';
 import Loading from '../../components/student/Loading';
+import { getErrorMessage } from '../../utils/getErrorMessage'
 
 const MyCourses = () => {
 
@@ -21,7 +22,7 @@ const MyCourses = () => {
       data.success && setCourses(data.courses)
 
     } catch (error) {
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
     }
 
   }
@@ -53,7 +54,7 @@ const MyCourses = () => {
                     <img src={course.courseThumbnail} alt="Course Image" className="w-16" />
                     <span className="truncate hidden md:block">{course.courseTitle}</span>
                   </td>
-                  <td className="px-4 py-3">{currency} {Math.floor(course.enrolledStudents.length * (course.coursePrice - course.discount * course.coursePrice / 100))}</td>
+                  <td className="px-4 py-3">{currency} {Math.floor(course.earnings)}</td>
                   <td className="px-4 py-3">{course.enrolledStudents.length}</td>
                   <td className="px-4 py-3">
                     {new Date(course.createdAt).toLocaleDateString()}

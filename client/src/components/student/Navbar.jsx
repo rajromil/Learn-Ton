@@ -5,6 +5,7 @@ import { AppContext } from '../../context/AppContext';
 import { useClerk, UserButton, useUser } from '@clerk/clerk-react';
 import { toast } from 'react-toastify';
 import axios from 'axios';
+import { getErrorMessage } from '../../utils/getErrorMessage'
 
 const Navbar = () => {
 
@@ -19,6 +20,8 @@ const Navbar = () => {
 
   const becomeEducator = async () => {
 
+    if (!user) return openSignIn()
+
     try {
 
       if (isEducator) {
@@ -27,7 +30,7 @@ const Navbar = () => {
       }
 
       const token = await getToken()
-      const { data } = await axios.get(backendUrl + '/api/educator/update-role', { headers: { Authorization: `Bearer ${token}` } })
+      const { data } = await axios.post(backendUrl + '/api/educator/update-role', {}, { headers: { Authorization: `Bearer ${token}` } })
       if (data.success) {
         toast.success(data.message)
         setIsEducator(true)
@@ -36,7 +39,7 @@ const Navbar = () => {
       }
 
     } catch (error) {
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
     }
   }
 

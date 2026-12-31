@@ -3,6 +3,7 @@ import axios from 'axios';
 import { AppContext } from '../../context/AppContext';
 import { toast } from 'react-toastify';
 import Loading from '../../components/student/Loading';
+import { getErrorMessage } from '../../utils/getErrorMessage'
 
 const StudentsEnrolled = () => {
 
@@ -21,11 +22,11 @@ const StudentsEnrolled = () => {
       if (data.success) {
         setEnrolledStudents(data.enrolledStudents.reverse())
       } else {
-        toast.success(data.message)
+        toast.error(data.message)
       }
 
     } catch (error) {
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
     }
   }
 

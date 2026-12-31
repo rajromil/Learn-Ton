@@ -1,16 +1,24 @@
 import express from 'express'
-import { addCourse, educatorDashboardData, getEducatorCourses, getEnrolledStudentsData, updateRoleToEducator } from '../controllers/educatorController.js';
+import { addCourse, deleteCourse, educatorDashboardData, getEducatorCourses, getEnrolledStudentsData, updateCourse, updateRoleToEducator } from '../controllers/educatorController.js';
 import upload from '../configs/multer.js';
-import { protectEducator } from '../middlewares/authMiddleware.js';
+import { protectEducator, requireUser } from '../middlewares/authMiddleware.js';
+import { sensitiveLimiter } from '../middlewares/rateLimit.js';
 
 
 const educatorRouter = express.Router()
 
-// Add Educator Role 
-educatorRouter.get('/update-role', updateRoleToEducator)
+// Every educator route needs a signed-in user
+educatorRouter.use(requireUser)
 
-// Add Courses 
-educatorRouter.post('/add-course', upload.single('image'), protectEducator, addCourse)
+// Add Educator Role 
+educatorRouter.post('/update-role', sensitiveLimiter, updateRoleToEducator)
+
+// Add Courses. The role is checked before the file is accepted.
+educatorRouter.post('/add-course', sensitiveLimiter, protectEducator, upload.single('image'), addCourse)
+
+// Edit and Delete Course
+educatorRouter.put('/course/:id', sensitiveLimiter, protectEducator, upload.single('image'), updateCourse)
+educatorRouter.delete('/course/:id', sensitiveLimiter, protectEducator, deleteCourse)
 
 // Get Educator Courses 
 educatorRouter.get('/courses', protectEducator, getEducatorCourses)

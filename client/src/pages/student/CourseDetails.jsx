@@ -9,6 +9,8 @@ import humanizeDuration from 'humanize-duration'
 import YouTube from 'react-youtube';
 import { useAuth } from '@clerk/clerk-react';
 import Loading from '../../components/student/Loading';
+import { getErrorMessage } from '../../utils/getErrorMessage'
+import { getVideoId } from '../../utils/getVideoId'
 
 const CourseDetails = () => {
 
@@ -17,6 +19,7 @@ const CourseDetails = () => {
   const [courseData, setCourseData] = useState(null)
   const [playerData, setPlayerData] = useState(null)
   const [isAlreadyEnrolled, setIsAlreadyEnrolled] = useState(false)
+  const [isEnrolling, setIsEnrolling] = useState(false)
 
   const { backendUrl, currency, userData, calculateChapterTime, calculateCourseDuration, calculateRating, calculateNoOfLectures } = useContext(AppContext)
   const { getToken } = useAuth()
@@ -36,7 +39,7 @@ const CourseDetails = () => {
 
     } catch (error) {
 
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
 
     }
 
@@ -64,6 +67,9 @@ const CourseDetails = () => {
         return toast.warn('Already Enrolled')
       }
 
+      // A second click would open a second checkout
+      setIsEnrolling(true)
+
       const token = await getToken();
 
       const { data } = await axios.post(backendUrl + '/api/user/purchase',
@@ -76,16 +82,18 @@ const CourseDetails = () => {
         window.location.replace(session_url)
       } else {
         toast.error(data.message)
+        setIsEnrolling(false)
       }
 
     } catch (error) {
-      toast.error(error.message)
+      toast.error(getErrorMessage(error))
+      setIsEnrolling(false)
     }
   }
 
   useEffect(() => {
     fetchCourseData()
-  }, [])
+  }, [id])
 
   useEffect(() => {
 
@@ -116,10 +124,10 @@ const CourseDetails = () => {
             </div>
             <p className='text-blue-600'>({courseData.courseRatings.length} {courseData.courseRatings.length > 1 ? 'ratings' : 'rating'})</p>
 
-            <p>{courseData.enrolledStudents.length} {courseData.enrolledStudents.length > 1 ? 'students' : 'student'}</p>
+            <p>{courseData.enrolledStudentsCount} {courseData.enrolledStudentsCount > 1 ? 'students' : 'student'}</p>
           </div>
 
-          <p className='text-sm'>Course by <span className='text-blue-600 underline'>{courseData.educator.name}</span></p>
+          <p className='text-sm'>Course by <span className='text-blue-600 underline'>{courseData.educator?.name}</span></p>
 
           <div className="pt-8 text-gray-800">
             <h2 className="text-xl font-semibold">Course Structure</h2>
@@ -146,7 +154,7 @@ const CourseDetails = () => {
                             <p>{lecture.lectureTitle}</p>
                             <div className='flex gap-2'>
                               {lecture.isPreviewFree && <p onClick={() => setPlayerData({
-                                videoId: lecture.lectureUrl.split('/').pop()
+                                videoId: getVideoId(lecture.lectureUrl)
                               })} className='text-blue-500 cursor-pointer'>Preview</p>}
                               <p>{humanizeDuration(lecture.lectureDuration * 60 * 1000, { units: ['h', 'm'] })}</p>
                             </div>
@@ -201,7 +209,7 @@ const CourseDetails = () => {
                 <p>{calculateNoOfLectures(courseData)} lessons</p>
               </div>
             </div>
-            <button onClick={enrollCourse} className="md:mt-6 mt-4 w-full py-3 rounded bg-blue-600 text-white font-medium">
+            <button onClick={enrollCourse} disabled={isEnrolling} className="md:mt-6 mt-4 w-full py-3 rounded bg-blue-600 text-white font-medium">
               {isAlreadyEnrolled ? "Already Enrolled" : "Enroll Now"}
             </button>
             <div className="pt-6">

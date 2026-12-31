@@ -1,137 +1,156 @@
+import mongoose from "mongoose";
 import { Webhook } from "svix";
-import User from "../models/User.js";
-import stripe from "stripe";
+import { getStripe } from "../configs/stripe.js";
+import { CourseProgress } from "../models/CourseProgress.js";
 import { Purchase } from "../models/Purchase.js";
-import Course from "../models/Course.js";
+import User from "../models/User.js";
+import { completePurchase } from "../utils/enrollment.js";
+import { upsertUser, userFromWebhook } from "../utils/syncUser.js";
 
+
+// Clerk and Stripe send a webhook again when the answer is not 2xx, so:
+// 400 = signature is wrong, 500 = try again later, 200 = handled or not relevant
 
 
 // API Controller Function to Manage Clerk User with database
 export const clerkWebhooks = async (req, res) => {
+
+  let event
+
   try {
 
     // Create a Svix instance with clerk webhook secret.
     const whook = new Webhook(process.env.CLERK_WEBHOOK_SECRET)
 
-    // Verifying Headers
-    await whook.verify(JSON.stringify(req.body), {
+    // Verifying the signature of the raw request body
+    event = whook.verify(req.body, {
       "svix-id": req.headers["svix-id"],
       "svix-timestamp": req.headers["svix-timestamp"],
       "svix-signature": req.headers["svix-signature"]
     })
 
-    // Getting Data from request body
-    const { data, type } = req.body
+  } catch (error) {
+    console.warn('Clerk webhook rejected:', error.message)
+    return res.status(400).json({ success: false, message: 'Invalid webhook signature' })
+  }
+
+  try {
+
+    const { data, type } = event
 
     // Switch Cases for differernt Events
     switch (type) {
-      case 'user.created': {
 
-        const userData = {
-          _id: data.id,
-          email: data.email_addresses[0].email_address,
-          name: data.first_name + " " + data.last_name,
-          imageUrl: data.image_url,
-          resume: ''
-        }
-        await User.create(userData)
-        res.json({})
+      case 'user.created': {
+        await upsertUser(data.id, userFromWebhook(data))
         break;
       }
 
       case 'user.updated': {
-        const userData = {
-          email: data.email_addresses[0].email_address,
-          name: data.first_name + " " + data.last_name,
-          imageUrl: data.image_url,
-        }
-        await User.findByIdAndUpdate(data.id, userData)
-        res.json({})
+        // No upsert: a late event must not bring back a deleted user
+        await User.findByIdAndUpdate(data.id, { $set: userFromWebhook(data) })
         break;
       }
 
       case 'user.deleted': {
+        // Purchases stay, because they are payment records
         await User.findByIdAndDelete(data.id)
-        res.json({})
+        await CourseProgress.deleteMany({ userId: data.id })
         break;
       }
+
       default:
         break;
     }
 
+    res.json({})
+
   } catch (error) {
-    res.json({ success: false, message: error.message })
+    console.error('Clerk webhook failed:', error)
+    res.status(500).json({ success: false, message: 'Webhook could not be processed' })
   }
 }
 
 
-// Stripe Gateway Initialize
-const stripeInstance = new stripe(process.env.STRIPE_SECRET_KEY)
+// Find our purchase from a Stripe checkout session or payment intent
+const findPurchase = async (object) => {
+
+  let purchaseId = object.metadata?.purchaseId
+
+  // Payments started before the id was saved on the payment intent
+  if (!purchaseId && object.object === 'payment_intent') {
+    const sessions = await getStripe().checkout.sessions.list({ payment_intent: object.id })
+    purchaseId = sessions.data[0]?.metadata?.purchaseId
+  }
+
+  return mongoose.isObjectIdOrHexString(purchaseId) ? Purchase.findById(purchaseId) : null
+}
 
 
 // Stripe Webhooks to Manage Payments Action
 export const stripeWebhooks = async (request, response) => {
-  const sig = request.headers['stripe-signature'];
 
   let event;
 
   try {
-    event = stripeInstance.webhooks.constructEvent(request.body, sig, process.env.STRIPE_WEBHOOK_SECRET);
+    event = getStripe().webhooks.constructEvent(
+      request.body, request.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET
+    );
   }
-  catch (err) {
-    response.status(400).send(`Webhook Error: ${err.message}`);
+  catch (error) {
+    console.warn('Stripe webhook rejected:', error.message)
+    return response.status(400).json({ success: false, message: 'Invalid webhook signature' });
   }
 
-  // Handle the event
-  switch (event.type) {
-    case 'payment_intent.succeeded': {
+  try {
 
-      const paymentIntent = event.data.object;
-      const paymentIntentId = paymentIntent.id;
+    const object = event.data.object
 
-      // Getting Session Metadata
-      const session = await stripeInstance.checkout.sessions.list({
-        payment_intent: paymentIntentId,
-      });
+    // Handle the event
+    switch (event.type) {
 
-      const { purchaseId } = session.data[0].metadata;
+      // Payment confirmed
+      case 'payment_intent.succeeded':
+      case 'checkout.session.completed':
+      case 'checkout.session.async_payment_succeeded': {
 
-      const purchaseData = await Purchase.findById(purchaseId)
-      const userData = await User.findById(purchaseData.userId)
-      const courseData = await Course.findById(purchaseData.courseId.toString())
+        // Bank payments complete the checkout before the money arrives
+        if (object.object === 'checkout.session' && object.payment_status === 'unpaid') break;
 
-      courseData.enrolledStudents.push(userData)
-      await courseData.save()
+        const purchase = await findPurchase(object)
 
-      userData.enrolledCourses.push(courseData._id)
-      await userData.save()
+        if (purchase) await completePurchase(purchase)
+        else console.warn(`Stripe event ${event.id} does not belong to a purchase`)
 
-      purchaseData.status = 'completed'
-      await purchaseData.save()
+        break;
+      }
 
-      break;
+      // Payment failed. The user can still pay in the same checkout.
+      case 'payment_intent.payment_failed':
+      case 'checkout.session.async_payment_failed': {
+        const purchase = await findPurchase(object)
+        if (purchase) await Purchase.updateOne({ _id: purchase._id, status: 'pending' }, { $set: { status: 'failed' } })
+        break;
+      }
+
+      // The user left the checkout without paying
+      case 'checkout.session.expired': {
+        const purchase = await findPurchase(object)
+        if (purchase) {
+          await Purchase.updateOne({ _id: purchase._id, status: { $in: ['pending', 'failed'] } }, { $set: { status: 'expired' } })
+        }
+        break;
+      }
+
+      default:
+        console.log(`Unhandled event type ${event.type}`);
     }
-    case 'payment_intent.payment_failed': {
-      const paymentIntent = event.data.object;
-      const paymentIntentId = paymentIntent.id;
 
-      // Getting Session Metadata
-      const session = await stripeInstance.checkout.sessions.list({
-        payment_intent: paymentIntentId,
-      });
+    // Return a response to acknowledge receipt of the event
+    response.json({ received: true });
 
-      const { purchaseId } = session.data[0].metadata;
-
-      const purchaseData = await Purchase.findById(purchaseId)
-      purchaseData.status = 'failed'
-      await purchaseData.save()
-
-      break;
-    }
-    default:
-      console.log(`Unhandled event type ${event.type}`);
+  } catch (error) {
+    console.error(`Stripe event ${event.id} failed:`, error)
+    response.status(500).json({ success: false, message: 'Webhook could not be processed' })
   }
-
-  // Return a response to acknowledge receipt of the event
-  response.json({ received: true });
 }

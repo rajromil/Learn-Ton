@@ -20,7 +20,7 @@ const courseSchema = new mongoose.Schema({
     courseTitle: { type: String, required: true },
     courseDescription: { type: String, required: true },
     courseThumbnail: { type: String },
-    coursePrice: { type: Number, required: true },
+    coursePrice: { type: Number, required: true, min: 0 },
     isPublished: { type: Boolean, default: true },
     discount: { type: Number, required: true, min: 0, max: 100 },
     courseContent: [chapterSchema], // Use the chapter schema here
@@ -42,6 +42,9 @@ const courseSchema = new mongoose.Schema({
         }
     ],
 }, { timestamps: true, minimize: false });
+
+courseSchema.index({ isPublished: 1 });
+courseSchema.index({ educator: 1 });
 
 const Course = mongoose.model('Course', courseSchema);
 
